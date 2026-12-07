@@ -2461,6 +2461,16 @@ var MQ = (function () {
     this.clientId = 'lb' + Math.random().toString(36).slice(2, 12);
     this.fails = 0;
     this.closed = false;
+    this.lastRx = 0;
+    var self = this;
+    // телефон или планшет мог «уснуть» сокет без события закрытия: при возврате на страницу проверяем связь
+    function wake() { self.check(); }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', wake);
+      window.addEventListener('pageshow', wake);
+      window.addEventListener('focus', wake);
+      document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') wake(); });
+    }
   }
 
   Client.prototype.start = function () { this._open(); };
@@ -2480,29 +2490,56 @@ var MQ = (function () {
       ws.send(packet(0x10, cat([vh, str(self.clientId)])));
     };
     ws.onmessage = function (ev) {
+      self.lastRx = Date.now();
       var d = new Uint8Array(ev.data), b = new Uint8Array(self.buf.length + d.length);
       b.set(self.buf); b.set(d, self.buf.length); self.buf = b;
       self._parse(function () { clearTimeout(timer); });
     };
     ws.onclose = ws.onerror = function () {
       clearTimeout(timer);
-      if (self.ws !== ws) return;
-      self.ws = null;
-      var was = self.connected;
-      self.connected = false;
-      clearInterval(self.ping);
-      self.buf = new Uint8Array(0);
-      if (!was) self.fails++;
-      self.onState('offline', self.idx);
-      self._retry();
+      self._down(ws);
     };
   };
 
-  Client.prototype._retry = function () {
+  // сокет потерян: убрать его и подключиться заново
+  Client.prototype._down = function (ws) {
+    if (this.ws !== ws || !ws) return;
+    ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+    try { ws.close(); } catch (e) {}
+    this.ws = null;
+    var was = this.connected;
+    this.connected = false;
+    clearInterval(this.ping); clearTimeout(this.probe);
+    this.buf = new Uint8Array(0);
+    if (!was) this.fails++;
+    this.onState('offline', this.idx);
+    this._retry(was ? 200 : null);
+  };
+
+  // принудительно переподключиться (связь «зависла»)
+  Client.prototype.reconnect = function () {
+    if (this.closed) return;
+    if (this.ws) this._down(this.ws);
+  };
+
+  // быстрая проверка: если давно ничего не приходило, шлём ping и ждём ответ 3 с
+  Client.prototype.check = function () {
+    var self = this;
+    if (self.closed || !self.ws) return;
+    if (!self.connected) return;
+    if (Date.now() - self.lastRx < 4000) return;
+    var ws = self.ws;
+    self._raw(new Uint8Array([0xC0, 0]));
+    clearTimeout(self.probe);
+    self.probe = setTimeout(function () { if (self.ws === ws && Date.now() - self.lastRx > 3000) self._down(ws); }, 3000);
+  };
+
+  Client.prototype._retry = function (delay) {
     var self = this;
     if (self.closed) return;
     if (!self.fixed && self.fails > 0 && self.fails % 1 === 0) self.idx = (self.idx + 1) % self.urls.length;
-    setTimeout(function () { self._open(); }, Math.min(3000, 500 + self.fails * 300));
+    clearTimeout(self.retryT);
+    self.retryT = setTimeout(function () { if (!self.ws) self._open(); }, delay != null ? delay : Math.min(3000, 500 + self.fails * 300));
   };
 
   Client.prototype._parse = function (onConnack) {
@@ -2522,7 +2559,14 @@ var MQ = (function () {
         this.connected = true; this.fails = 0;
         var self = this;
         this.subs.forEach(function (s) { self._sendSub(s); });
-        this.ping = setInterval(function () { self._raw(new Uint8Array([0xC0, 0])); }, 20000);
+        clearInterval(this.ping);
+        // ping каждые 4 с; если 9 с от брокера тишина - сокет мёртв, переподключаемся
+        var ws = this.ws;
+        this.ping = setInterval(function () {
+          if (self.ws !== ws) return;
+          if (Date.now() - self.lastRx > 9000) { self._down(ws); return; }
+          self._raw(new Uint8Array([0xC0, 0]));
+        }, 4000);
         this.onState('online', this.idx);
       } else if (t === 3) {
         var tl = (body[0] << 8) | body[1];
@@ -2559,7 +2603,7 @@ var MQ = (function () {
 
   Client.prototype.close = function () {
     this.closed = true;
-    clearInterval(this.ping);
+    clearInterval(this.ping); clearTimeout(this.probe); clearTimeout(this.retryT);
     this._raw(new Uint8Array([0xE0, 0]));
     try { this.ws && this.ws.close(); } catch (e) {}
   };
@@ -2983,7 +3027,8 @@ function player(room, bIdx) {
     if (!me.slot || !st.players.some(function (p) { return p.id === me.slot; })) {
       show('pick');
       $('pickMsg').textContent = st.players.length ? 'Нажмите на своё имя' : 'Ведущий ещё не добавил игроков';
-      $('pickList').innerHTML = st.players.map(function (p) { return '<button class="pbtn" data-id="' + p.id + '" style="background:' + p.color + '">' + esc(p.name) + '</button>'; }).join('');
+      var ph = st.players.map(function (p) { return '<button class="pbtn" data-id="' + p.id + '" style="background:' + p.color + '">' + esc(p.name) + '</button>'; }).join('');
+      if ($('pickList').innerHTML !== ph) $('pickList').innerHTML = ph; // не пересоздавать кнопки под пальцем
       return;
     }
     show('pl');
@@ -3062,8 +3107,14 @@ function player(room, bIdx) {
   mq.subscribe(P + '/pong/' + me.dev);
   setInterval(ping, 2000);
   setInterval(render, 3000);
+  // ведущий не отвечает дольше 5 с, хотя брокер на связи: переподключаемся (не чаще раза в 8 с)
+  var lastFix = 0;
+  setInterval(function () {
+    if (net === 'online' && lastPong && now() - lastPong > 5000 && now() - lastFix > 8000) { lastFix = now(); mq.reconnect(); }
+  }, 1000);
   render();
   mq.start();
+  window.__plmq = mq;
   window.__pl = { me: me, get st() { return st; }, get offset() { return offset; }, press: press };
 }
 })();
