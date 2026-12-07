@@ -67,6 +67,8 @@ label.ck input{width:22px;height:22px}
  <div class="wrap">
   <div class="bar"><h1>Кто первый</h1><div><span id="hDot" class="dot"></span> <span id="hNet" class="muted">подключаюсь</span></div></div>
   <div class="muted">Комната <b id="hRoom"></b></div>
+  <div class="muted">Пока идёт игра, эта страница должна быть открыта на экране: если свернуть её, переключиться на другое приложение или погасить экран, у всех игроков сразу будет «Ведущий не на связи». Музыку лучше включать с другого устройства.</div>
+  <div id="hAway" class="card hidden" style="background:#fff3cd;color:#5c4400"></div>
   <div class="tabs"><button id="tPrep" class="act">Подготовка</button><button id="tGame">Игра</button></div>
 
   <div id="vPrep">
@@ -2990,6 +2992,17 @@ function host() {
   });
   mq.subscribe(P + '/ping');
   mq.subscribe(P + '/press');
+  // страница ведущего была свёрнута: в это время игроки оставались без ответа - показать, сколько
+  var hiddenAt = 0;
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'hidden') { hiddenAt = now(); return; }
+    if (!hiddenAt) return;
+    var sec = Math.round((now() - hiddenAt) / 1000); hiddenAt = 0;
+    if (sec < 3) return;
+    var a = $('hAway'); a.textContent = 'Страница была свёрнута ' + sec + ' с - всё это время у игроков было «Ведущий не на связи». Сейчас связь восстановится сама.';
+    a.classList.remove('hidden'); clearTimeout(a._t); a._t = setTimeout(function () { a.classList.add('hidden'); }, 12000);
+    if (mq.connected) pubState();
+  });
   renderLink();
   loadAll().then(renderPlayers);
   renderPlayers(); refreshUnlock(); renderStage();
@@ -3036,7 +3049,12 @@ function player(room, bIdx) {
     var btn = $('btn'), msg = $('msg'), pad = $('pad');
     var mine = st.players.find(function (p) { return p.id === me.slot; });
     btn.className = ''; pad.style.background = '';
-    if (!ok) { btn.className = 'off'; btn.textContent = 'Нет связи'; msg.textContent = 'Проверьте Wi-Fi, подключаюсь заново...'; return; }
+    if (!ok) {
+      btn.className = 'off';
+      if (net === 'online') { btn.textContent = 'Ведущий не на связи'; msg.textContent = 'Интернет у тебя в порядке. Ждём телефон ведущего: у него страница игры должна быть открыта и экран не гаснуть.'; }
+      else { btn.textContent = 'Нет связи'; msg.textContent = 'Проверьте Wi-Fi, подключаюсь заново...'; }
+      return;
+    }
     if (st.winner === me.slot) {
       pad.style.background = '#1f9d4c'; btn.className = 'off'; btn.style.background = mine.color; btn.style.color = '#fff'; btn.textContent = 'Ты отвечаешь!'; msg.textContent = st.test ? 'Проверка: тебя слышно у ведущего' : 'Говори ответ!';
       return;
@@ -3107,10 +3125,14 @@ function player(room, bIdx) {
   mq.subscribe(P + '/pong/' + me.dev);
   setInterval(ping, 2000);
   setInterval(render, 3000);
-  // ведущий не отвечает дольше 5 с, хотя брокер на связи: переподключаемся (не чаще раза в 8 с)
-  var lastFix = 0;
+  // ведущий молчит дольше 5 с: сначала проверяем свой сокет (ping брокеру, ждём 3 с) - если он мёртв, переподключаемся;
+  // если брокер отвечает, значит молчит сам ведущий, и рвать связь не нужно. Раз в 30 с всё же переподключаемся на всякий случай.
+  var lastChk = 0, lastFix = 0;
   setInterval(function () {
-    if (net === 'online' && lastPong && now() - lastPong > 5000 && now() - lastFix > 8000) { lastFix = now(); mq.reconnect(); }
+    if (net !== 'online' || !lastPong) return;
+    var quiet = now() - lastPong;
+    if (quiet > 5000 && now() - lastChk > 4000) { lastChk = now(); mq.check(); }
+    if (quiet > 30000 && now() - lastFix > 30000) { lastFix = now(); mq.reconnect(); }
   }, 1000);
   render();
   mq.start();
