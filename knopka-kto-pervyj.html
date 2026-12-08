@@ -2429,6 +2429,10 @@ var qrcode = function() {
 </script>
 <script>
 // Минимальный клиент MQTT 3.1.1 поверх WebSocket (QoS 0, retain), без внешних библиотек.
+// Держит две параллельные «линии» к одному брокеру. У части российских провайдеров соединение
+// с зарубежным сервером «замерзает» после ~16 КБ данных (без обрыва и без ошибки). Поэтому каждая
+// линия заранее, по счётчику принятых байтов, закрывается и открывается заново, пока вторая
+// работает, а если всё же замёрзла - вторая линия держит связь, пока первая переподключается.
 var MQ = (function () {
   var enc = new TextEncoder(), dec = new TextDecoder();
 
@@ -2450,6 +2454,11 @@ var MQ = (function () {
     return cat([new Uint8Array([type]), new Uint8Array(lb), body]);
   }
 
+  var LANES = 2;
+  var QUIET = 8000;          // столько тишины от брокера - линия замёрзла
+  var RECYCLE_BYTES = 6500;  // после стольких принятых байтов линию заранее меняем: ещё ~5 КБ уходит на шифрование
+                           // при подключении и ~30 байт на служебное в каждом сообщении, итого с запасом до ~16 КБ
+
   function Client(urls, opts) {
     this.urls = urls;
     this.idx = opts.brokerIndex || 0;
@@ -2458,12 +2467,16 @@ var MQ = (function () {
     this.onState = opts.onState || function () {};
     this.subs = [];
     this.connected = false;
-    this.buf = new Uint8Array(0);
+    this.ws = null;            // для совместимости: сокет самой «свежей» линии
     this.pid = 1;
-    this.clientId = 'lb' + Math.random().toString(36).slice(2, 12);
     this.fails = 0;
     this.closed = false;
     this.lastRx = 0;
+    this.limit = RECYCLE_BYTES;
+    try { var ll = +localStorage.getItem('lotobuzz-mqlimit'); if (ll >= 1500 && ll < this.limit) this.limit = ll; } catch (e) {}
+    this.stats = { opens: 0, recycles: 0, freezes: 0, freezeAt: [] };
+    this.lanes = [];
+    for (var i = 0; i < LANES; i++) this.lanes.push({ n: i, ws: null, connected: false, buf: new Uint8Array(0), lastRx: 0, rxBytes: 0 });
     var self = this;
     // телефон или планшет мог «уснуть» сокет без события закрытия: при возврате на страницу проверяем связь
     function wake() { self.check(); }
@@ -2475,101 +2488,152 @@ var MQ = (function () {
     }
   }
 
-  Client.prototype.start = function () { this._open(); };
-
-  Client.prototype._open = function () {
+  Client.prototype.start = function () {
     var self = this;
-    if (self.closed) return;
+    self._open(self.lanes[0]);
+    // вторую линию открываем чуть позже, чтобы линии не менялись одновременно
+    setTimeout(function () { if (!self.lanes[1].ws) self._open(self.lanes[1]); }, 2500);
+    clearInterval(self.tick);
+    self.tick = setInterval(function () { self._tick(); }, 1000);
+  };
+
+  Client.prototype._open = function (L) {
+    var self = this;
+    if (self.closed || L.ws) return;
+    clearTimeout(L.retryT);
     var url = self.urls[self.idx];
-    self.onState('connecting', self.idx);
+    L.idx = self.idx;
+    if (!self.connected) self.onState('connecting', self.idx);
     var ws;
-    try { ws = new WebSocket(url, 'mqtt'); } catch (e) { return self._retry(); }
+    try { ws = new WebSocket(url, 'mqtt'); } catch (e) { return self._retry(L); }
     ws.binaryType = 'arraybuffer';
-    self.ws = ws;
-    var timer = setTimeout(function () { try { ws.close(); } catch (e) {} }, 7000);
+    L.ws = ws; L.connected = false; L.buf = new Uint8Array(0); L.rxBytes = 0; L.lastRx = Date.now(); L.lastPing = 0;
+    self.stats.opens++;
+    L.timer = setTimeout(function () { if (L.ws === ws && !L.connected) self._down(L, ws); }, 10000);
     ws.onopen = function () {
       var vh = cat([str('MQTT'), new Uint8Array([4, 2, 0, 30])]);
-      ws.send(packet(0x10, cat([vh, str(self.clientId)])));
+      ws.send(packet(0x10, cat([vh, str('lb' + Math.random().toString(36).slice(2, 12))])));
     };
     ws.onmessage = function (ev) {
-      self.lastRx = Date.now();
-      var d = new Uint8Array(ev.data), b = new Uint8Array(self.buf.length + d.length);
-      b.set(self.buf); b.set(d, self.buf.length); self.buf = b;
-      self._parse(function () { clearTimeout(timer); });
+      if (L.ws !== ws) return;
+      var t = Date.now();
+      L.lastRx = t; self.lastRx = Math.max(self.lastRx, t);
+      var d = new Uint8Array(ev.data);
+      L.rxBytes += d.length + 30;
+      var b = new Uint8Array(L.buf.length + d.length);
+      b.set(L.buf); b.set(d, L.buf.length); L.buf = b;
+      self._parse(L);
     };
-    ws.onclose = ws.onerror = function () {
-      clearTimeout(timer);
-      self._down(ws);
-    };
+    ws.onclose = ws.onerror = function () { self._down(L, ws); };
   };
 
-  // сокет потерян: убрать его и подключиться заново
-  Client.prototype._down = function (ws) {
-    if (this.ws !== ws || !ws) return;
+  // линия потеряна: убрать сокет и открыть заново
+  Client.prototype._down = function (L, ws, quick) {
+    if (!ws || L.ws !== ws) return;
     ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
     try { ws.close(); } catch (e) {}
-    this.ws = null;
-    var was = this.connected;
-    this.connected = false;
-    clearInterval(this.ping); clearTimeout(this.probe);
-    this.buf = new Uint8Array(0);
+    clearTimeout(L.timer); clearTimeout(L.probe);
+    var was = L.connected;
+    L.ws = null; L.connected = false; L.buf = new Uint8Array(0);
     if (!was) this.fails++;
-    this.onState('offline', this.idx);
-    this._retry(was ? 200 : null);
+    this._update();
+    this._retry(L, was || quick ? 150 : null);
   };
 
-  // принудительно переподключиться (связь «зависла»)
-  Client.prototype.reconnect = function () {
-    if (this.closed) return;
-    if (this.ws) this._down(this.ws);
-  };
-
-  // быстрая проверка: если давно ничего не приходило, шлём ping и ждём ответ 3 с
-  Client.prototype.check = function () {
-    var self = this;
-    if (self.closed || !self.ws) return;
-    if (!self.connected) return;
-    if (Date.now() - self.lastRx < 4000) return;
-    var ws = self.ws;
-    self._raw(new Uint8Array([0xC0, 0]));
-    clearTimeout(self.probe);
-    self.probe = setTimeout(function () { if (self.ws === ws && Date.now() - self.lastRx > 3000) self._down(ws); }, 3000);
-  };
-
-  Client.prototype._retry = function (delay) {
+  Client.prototype._retry = function (L, delay) {
     var self = this;
     if (self.closed) return;
-    if (!self.fixed && self.fails > 0 && self.fails % 1 === 0) self.idx = (self.idx + 1) % self.urls.length;
-    clearTimeout(self.retryT);
-    self.retryT = setTimeout(function () { if (!self.ws) self._open(); }, delay != null ? delay : Math.min(3000, 500 + self.fails * 300));
+    // брокер ещё не выбран окончательно и ни одна линия не поднялась - пробуем следующий
+    if (!self.fixed && !self.connected && self.fails > 0) self.idx = (self.idx + 1) % self.urls.length;
+    clearTimeout(L.retryT);
+    L.retryT = setTimeout(function () { if (!L.ws) self._open(L); }, delay != null ? delay : Math.min(3000, 500 + self.fails * 300));
   };
 
-  Client.prototype._parse = function (onConnack) {
-    while (this.buf.length >= 2) {
+  Client.prototype._update = function () {
+    var best = null;
+    this.lanes.forEach(function (L) { if (L.connected && (!best || L.lastRx > best.lastRx)) best = L; });
+    this.ws = best ? best.ws : null;
+    var on = !!best;
+    if (on !== this.connected) {
+      this.connected = on;
+      this.onState(on ? 'online' : 'offline', this.idx);
+    }
+  };
+
+  Client.prototype._live = function (L) { return L.connected && Date.now() - L.lastRx < 4000; };
+
+  Client.prototype._tick = function () {
+    var self = this, t = Date.now();
+    if (self.closed) return;
+    self.lanes.forEach(function (L, i) {
+      if (!L.connected) return;
+      var other = self.lanes[(i + 1) % self.lanes.length];
+      // тишина - линия замёрзла: запомнить, на скольких байтах, и переподключить
+      if (t - L.lastRx > QUIET) {
+        self.stats.freezes++; self.stats.freezeAt.push(L.rxBytes);
+        if (L.rxBytes > 1500 && L.rxBytes * 0.6 < self.limit) {
+          self.limit = Math.max(1500, Math.floor(L.rxBytes * 0.6));
+          try { localStorage.setItem('lotobuzz-mqlimit', String(self.limit)); } catch (e) {}
+        }
+        self._down(L, L.ws, true);
+        return;
+      }
+      // заранее сменить линию, пока соседняя живая (или если перебрали лимит в полтора раза)
+      if (L.rxBytes >= self.limit && (self._live(other) || L.rxBytes >= self.limit * 1.5)) {
+        self.stats.recycles++;
+        self._raw(L, new Uint8Array([0xE0, 0]));
+        self._down(L, L.ws, true);
+        return;
+      }
+      // держим линию живой: ping брокеру, если давно ничего не приходило
+      if (t - L.lastRx > 3000 && t - L.lastPing > 3000) { L.lastPing = t; self._raw(L, new Uint8Array([0xC0, 0])); }
+    });
+    self._update();
+  };
+
+  // принудительно переподключить все линии (связь «зависла»)
+  Client.prototype.reconnect = function () {
+    var self = this;
+    if (self.closed) return;
+    self.lanes.forEach(function (L, i) {
+      if (L.ws) setTimeout(function () { if (L.ws) self._down(L, L.ws, true); }, i * 1500);
+    });
+  };
+
+  // быстрая проверка: линии, от которых давно ничего не было, пингуем и ждём ответ 3 с
+  Client.prototype.check = function () {
+    var self = this;
+    if (self.closed) return;
+    self.lanes.forEach(function (L) {
+      if (!L.connected || Date.now() - L.lastRx < 4000) return;
+      var ws = L.ws;
+      self._raw(L, new Uint8Array([0xC0, 0]));
+      clearTimeout(L.probe);
+      L.probe = setTimeout(function () { if (L.ws === ws && Date.now() - L.lastRx > 3000) self._down(L, ws, true); }, 3000);
+    });
+  };
+
+  Client.prototype._parse = function (L) {
+    while (L.buf.length >= 2) {
       var mul = 1, len = 0, i = 1, byte;
       do {
-        if (i >= this.buf.length) return;
-        byte = this.buf[i++]; len += (byte & 127) * mul; mul *= 128;
+        if (i >= L.buf.length) return;
+        byte = L.buf[i++]; len += (byte & 127) * mul; mul *= 128;
       } while (byte & 128);
-      if (this.buf.length < i + len) return;
-      var type = this.buf[0], body = this.buf.slice(i, i + len);
-      this.buf = this.buf.slice(i + len);
+      if (L.buf.length < i + len) return;
+      var type = L.buf[0], body = L.buf.slice(i, i + len);
+      L.buf = L.buf.slice(i + len);
       var t = type >> 4;
       if (t === 2) {
-        if (body[1] !== 0) { try { this.ws.close(); } catch (e) {} return; }
-        onConnack();
-        this.connected = true; this.fails = 0;
+        if (body[1] !== 0) { try { L.ws.close(); } catch (e) {} return; }
+        clearTimeout(L.timer);
         var self = this;
-        this.subs.forEach(function (s) { self._sendSub(s); });
-        clearInterval(this.ping);
-        // ping каждые 4 с; если 9 с от брокера тишина - сокет мёртв, переподключаемся
-        var ws = this.ws;
-        this.ping = setInterval(function () {
-          if (self.ws !== ws) return;
-          if (Date.now() - self.lastRx > 9000) { self._down(ws); return; }
-          self._raw(new Uint8Array([0xC0, 0]));
-        }, 4000);
-        this.onState('online', this.idx);
+        // первая поднятая линия выбирает брокера; линии на другом брокере переоткрываем
+        if (!self.connected && L.idx !== self.idx) self.idx = L.idx;
+        if (L.idx !== self.idx) { self._down(L, L.ws, true); return; }
+        L.connected = true; self.fails = 0;
+        self.subs.forEach(function (s) { self._sendSub(L, s); });
+        self._update();
       } else if (t === 3) {
         var tl = (body[0] << 8) | body[1];
         var topic = dec.decode(body.slice(2, 2 + tl));
@@ -2582,32 +2646,44 @@ var MQ = (function () {
     }
   };
 
-  Client.prototype._raw = function (p) {
-    if (this.ws && this.ws.readyState === 1) { try { this.ws.send(p); return true; } catch (e) {} }
+  Client.prototype._raw = function (L, p) {
+    if (L.ws && L.ws.readyState === 1) { try { L.ws.send(p); return true; } catch (e) {} }
     return false;
   };
 
-  Client.prototype._sendSub = function (topic) {
+  Client.prototype._sendSub = function (L, topic) {
     this.pid = (this.pid % 60000) + 1;
-    this._raw(packet(0x82, cat([new Uint8Array([this.pid >> 8, this.pid & 255]), str(topic), new Uint8Array([0])])));
+    this._raw(L, packet(0x82, cat([new Uint8Array([this.pid >> 8, this.pid & 255]), str(topic), new Uint8Array([0])])));
   };
 
   Client.prototype.subscribe = function (topic) {
-    if (this.subs.indexOf(topic) < 0) this.subs.push(topic);
-    if (this.connected) this._sendSub(topic);
+    var self = this;
+    if (self.subs.indexOf(topic) < 0) self.subs.push(topic);
+    self.lanes.forEach(function (L) { if (L.connected) self._sendSub(L, topic); });
   };
 
-  Client.prototype.publish = function (topic, obj, retain) {
-    if (!this.connected) return false;
-    var payload = obj === null ? new Uint8Array(0) : enc.encode(JSON.stringify(obj));
-    return this._raw(packet(retain ? 0x31 : 0x30, cat([str(topic), payload])));
+  // all: true - отправить по всем линиям (важное: нажатие, состояние игры). Получатель видит дубль и отбрасывает его.
+  // Иначе - по самой «свежей» линии.
+  Client.prototype.publish = function (topic, obj, retain, all) {
+    var self = this;
+    if (!self.connected) return false;
+    var p = packet(retain ? 0x31 : 0x30, cat([str(topic), obj === null ? new Uint8Array(0) : enc.encode(JSON.stringify(obj))]));
+    var live = self.lanes.filter(function (L) { return L.connected; }).sort(function (a, b) { return b.lastRx - a.lastRx; });
+    if (!all) live = live.slice(0, 1);
+    var ok = false;
+    live.forEach(function (L) { if (self._raw(L, p)) ok = true; });
+    return ok;
   };
 
   Client.prototype.close = function () {
-    this.closed = true;
-    clearInterval(this.ping); clearTimeout(this.probe); clearTimeout(this.retryT);
-    this._raw(new Uint8Array([0xE0, 0]));
-    try { this.ws && this.ws.close(); } catch (e) {}
+    var self = this;
+    self.closed = true;
+    clearInterval(self.tick);
+    self.lanes.forEach(function (L) {
+      clearTimeout(L.timer); clearTimeout(L.probe); clearTimeout(L.retryT);
+      self._raw(L, new Uint8Array([0xE0, 0]));
+      try { L.ws && L.ws.close(); } catch (e) {}
+    });
   };
 
   return { Client: Client };
@@ -2660,6 +2736,7 @@ function host() {
   var presses = {};      // slot -> {t, arr}
   var decideTimer = null;
   var lastSeen = {};     // slot -> время последнего пинга
+  var lastPingC = {};    // dev -> метка последнего пинга (отсев дублей)
   var tab = 'prep';
 
   $('hRoom').textContent = cfg.room.toUpperCase();
@@ -2811,7 +2888,7 @@ function host() {
     st.test = tab === 'prep';
     st.noRepeat = cfg.noRepeat;
     st.ts = now();
-    mq.publish(P + '/state', st, true);
+    mq.publish(P + '/state', st, true, true);
     renderStage();
   }
   function online(slot) { return lastSeen[slot] && now() - lastSeen[slot] < 8000; }
@@ -2879,7 +2956,7 @@ function host() {
   };
   $('newRoom').onclick = function () {
     if (!confirm('Создать новую комнату? Всем игрокам придётся заново открыть ссылку или код.')) return;
-    mq.publish(P + '/state', null, true);
+    mq.publish(P + '/state', null, true, true);
     cfg.room = rid(6); save(); location.reload();
   };
   $('optManual').onchange = function () { cfg.manual = this.checked; save(); };
@@ -2986,6 +3063,8 @@ function host() {
       var sub = topic.slice(P.length + 1);
       if (sub === 'ping' && m.dev) {
         if (m.slot) lastSeen[m.slot] = now();
+        if (lastPingC[m.dev] === m.c) return; // тот же ping пришёл второй линией связи
+        lastPingC[m.dev] = m.c;
         mq.publish(P + '/pong/' + m.dev, { c: m.c, h: now() }, false);
       } else if (sub === 'press') onPress(m);
     }
@@ -3026,7 +3105,7 @@ function player(room, bIdx) {
 
   function pName() { if (!st) return ''; var p = st.players.find(function (x) { return x.id === me.slot; }); return p ? p.name : ''; }
   function nameOf(id) { var p = st && st.players.find(function (x) { return x.id === id; }); return p ? p.name : '?'; }
-  function hostOk() { return net === 'online' && now() - lastPong < 9000; }
+  function hostOk() { return net === 'online' && now() - lastPong < 10000; }
 
   function render() {
     var ok = hostOk();
@@ -3092,7 +3171,7 @@ function player(room, bIdx) {
     if (pressedRound === st.k) return;
     pressedRound = st.k; pressedAt = now();
     var t = offset === null ? null : now() + offset;
-    mq.publish(P + '/press', { slot: me.slot, dev: me.dev, round: st.round, t: t }, false);
+    mq.publish(P + '/press', { slot: me.slot, dev: me.dev, round: st.round, t: t }, false, true);
     if (navigator.vibrate) navigator.vibrate(60);
     render();
     setTimeout(render, 4100);
@@ -3108,6 +3187,7 @@ function player(room, bIdx) {
     onMessage: function (topic, m) {
       var sub = topic.slice(P.length + 1);
       if (sub === 'state') {
+        if (st && st.ts && m.ts && m.ts < st.ts) return; // старая копия, пришедшая второй линией
         st = m;
         render();
       } else if (sub === 'pong/' + me.dev) {
@@ -3123,7 +3203,7 @@ function player(room, bIdx) {
   });
   mq.subscribe(P + '/state');
   mq.subscribe(P + '/pong/' + me.dev);
-  setInterval(ping, 2000);
+  setInterval(ping, 3000);
   setInterval(render, 3000);
   // ведущий молчит дольше 5 с: сначала проверяем свой сокет (ping брокеру, ждём 3 с) - если он мёртв, переподключаемся;
   // если брокер отвечает, значит молчит сам ведущий, и рвать связь не нужно. Раз в 30 с всё же переподключаемся на всякий случай.
